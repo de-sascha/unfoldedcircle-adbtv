@@ -140,4 +140,7 @@ internal static partial class IntegrationLogger
 
     [LoggerMessage(EventId = 50, Level = LogLevel.Debug, Message = "Skipping connect to {ClientKey} during back-off.")]
     public static partial void SkippingConnectDuringBackoff(this ILogger logger, in AdbTvClientKey clientKey);
+
+    [LoggerMessage(EventId = 51, Level = LogLevel.Information, Message = "App list of {EntityId} changed: {Before} apps before, {After} now.")]
+    public static partial void AppListRefreshed(this ILogger logger, string entityId, int before, int after);
 }

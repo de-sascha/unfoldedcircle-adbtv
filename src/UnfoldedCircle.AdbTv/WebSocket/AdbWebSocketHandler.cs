@@ -301,6 +301,78 @@ internal sealed partial class AdbWebSocketHandler(
     private readonly ConcurrentDictionary<string, Task> _appLabelResolutionTasks = new(StringComparer.OrdinalIgnoreCase);
     private readonly Lock _appFetchLock = new();
 
+    // Installed apps change rarely, and listing packages is one cheap exec. Names are only resolved on a change.
+    private static readonly TimeSpan AppRefreshInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan AppLabelRetryInterval = TimeSpan.FromMinutes(5);
+    private readonly ConcurrentDictionary<string, AppRefreshState> _appRefreshStates = new(StringComparer.OrdinalIgnoreCase);
+
+    private sealed class AppRefreshState
+    {
+        public long LastCheck { get; set; } = Stopwatch.GetTimestamp();
+        public long LastLabelAttempt { get; set; } = Stopwatch.GetTimestamp();
+    }
+
+    /// <summary>
+    /// Compares the packages on the device with the cached list, so apps that were installed or removed after the
+    /// first fetch show up without restarting the driver. The cached list stays in place until the names of new
+    /// apps are known. Only called from the polling loop: commands never wait for it.
+    /// </summary>
+    private async ValueTask RefreshAppsIfChangedAsync(AdbTvClientHolder holder, string baseEntityId, CancellationToken cancellationToken)
+    {
+        if (!_entityIdAppAliasesMap.TryGetValue(baseEntityId, out var aliases))
+            return;
+
+        // The first pass may still be resolving names.
+        if (_appLabelResolutionTasks.TryGetValue(baseEntityId, out var firstPass) && !firstPass.IsCompleted)
+            return;
+
+        var state = _appRefreshStates.GetOrAdd(baseEntityId, static _ => new AppRefreshState());
+        if (Stopwatch.GetElapsedTime(state.LastCheck) < AppRefreshInterval)
+            return;
+
+        state.LastCheck = Stopwatch.GetTimestamp();
+        var packageNames = await GetInstalledPackagesAsync(holder, cancellationToken);
+        // An empty answer is a hiccup of the package manager far more often than a device without any app.
+        if (packageNames.Count == 0)
+            return;
+
+        var known = aliases.Values.DistinctBy(static app => app.PackageName, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(static app => app.PackageName, StringComparer.OrdinalIgnoreCase);
+        var changed = known.Count != packageNames.Count || !packageNames.TrueForAll(known.ContainsKey);
+        var unnamed = known.Values.Any(static app => app.DisplayName.Equals(app.PackageName, StringComparison.OrdinalIgnoreCase));
+        if (!changed && (!unnamed || Stopwatch.GetElapsedTime(state.LastLabelAttempt) < AppLabelRetryInterval))
+            return;
+
+        state.LastLabelAttempt = Stopwatch.GetTimestamp();
+        var labels = await GetAppLabelsAsync(holder, packageNames, cancellationToken);
+        var apps = packageNames.ConvertAll(packageName =>
+        {
+            if (labels is not null && labels.TryGetValue(packageName, out var label))
+                return new AppReference(label, packageName, label);
+
+            return known.TryGetValue(packageName, out var app) ? app : new AppReference(packageName, packageName, packageName);
+        });
+
+        if (!changed && apps.TrueForAll(app => known[app.PackageName].DisplayName.Equals(app.DisplayName, StringComparison.Ordinal)))
+            return;
+
+        SetAppsCache(baseEntityId, apps);
+        _logger.AppListRefreshed(baseEntityId, known.Count, apps.Count);
+    }
+
+    private static async Task<List<string>> GetInstalledPackagesAsync(AdbTvClientHolder holder, CancellationToken cancellationToken)
+    {
+        var packageNames = new List<string>();
+        await foreach (string appIdentifier in holder.Connection.ExecuteLinesAsync("pm list packages -3", cancellationToken))
+        {
+            var packageName = appIdentifier.Replace("package:", string.Empty, StringComparison.OrdinalIgnoreCase).Trim();
+            if (LooksLikePackageName(packageName))
+                packageNames.Add(packageName);
+        }
+
+        return packageNames;
+    }
+
     private async ValueTask<bool> PopulateApps(string wsId, string entityId, CancellationToken cancellationToken)
     {
         var baseIdentifier = entityId.AsMemory().GetBaseIdentifier();
@@ -335,13 +407,7 @@ internal sealed partial class AdbWebSocketHandler(
 
                 // Publish package identifiers first so the source/options list is available as soon as
                 // pm returns. Friendly labels are resolved in the background and replace this list later.
-                var packageNames = new List<string>();
-                await foreach (string appIdentifier in adbClientHolder.Connection.ExecuteLinesAsync("pm list packages -3", cancellationToken))
-                {
-                    var packageName = appIdentifier.Replace("package:", string.Empty, StringComparison.OrdinalIgnoreCase).Trim();
-                    if (LooksLikePackageName(packageName))
-                        packageNames.Add(packageName);
-                }
+                var packageNames = await GetInstalledPackagesAsync(adbClientHolder, cancellationToken);
 
                 var baseEntityId = baseIdentifier.ToString();
                 SetAppsCache(baseEntityId,
@@ -377,32 +443,9 @@ internal sealed partial class AdbWebSocketHandler(
             if (adbClientHolder is null)
                 return;
 
-            var helperCheck = await adbClientHolder.Connection.ExecuteAsync($"test -s {AppNamesHelper.RemotePath}", cancellationToken);
-            var helperAvailable = helperCheck.IsSuccess;
-            if (!helperAvailable)
-            {
-                var uploadCommand = $"printf '%s' '{AppNamesHelper.DexBase64}' | base64 -d > {AppNamesHelper.RemotePath} && chmod 644 {AppNamesHelper.RemotePath}";
-                var uploadResult = await adbClientHolder.Connection.ExecuteAsync(uploadCommand, cancellationToken);
-                helperAvailable = uploadResult.IsSuccess;
-            }
-
-            if (!helperAvailable)
+            var labelsByPackage = await GetAppLabelsAsync(adbClientHolder, packageNames, cancellationToken);
+            if (labelsByPackage is null)
                 return;
-
-            var labelsByPackage = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var packageArguments = string.Join(' ', packageNames);
-            var helperCommand = $"app_process -cp {AppNamesHelper.RemotePath} /system/bin uc.adbtv.AppNames {packageArguments}";
-            await foreach (string appLine in adbClientHolder.Connection.ExecuteLinesAsync(helperCommand, cancellationToken))
-            {
-                var separatorIndex = appLine.IndexOf('\t');
-                if (separatorIndex <= 0)
-                    continue;
-
-                var packageName = appLine[..separatorIndex].Trim();
-                var label = appLine[(separatorIndex + 1)..].Trim();
-                if (LooksLikePackageName(packageName))
-                    labelsByPackage[packageName] = string.IsNullOrEmpty(label) ? packageName : label;
-            }
 
             var appReferences = new List<AppReference>(packageNames.Count);
             foreach (var packageName in packageNames)
@@ -422,6 +465,39 @@ internal sealed partial class AdbWebSocketHandler(
         {
             _logger.FailedToResolveAndroidApplicationLabels(e, entityId);
         }
+    }
+
+    /// <summary>Asks the device for the application names. Returns <see langword="null"/> if the helper can't be used.</summary>
+    private static async Task<Dictionary<string, string>?> GetAppLabelsAsync(AdbTvClientHolder holder, List<string> packageNames, CancellationToken cancellationToken)
+    {
+        var helperCheck = await holder.Connection.ExecuteAsync($"test -s {AppNamesHelper.RemotePath}", cancellationToken);
+        var helperAvailable = helperCheck.IsSuccess;
+        if (!helperAvailable)
+        {
+            var uploadCommand = $"printf '%s' '{AppNamesHelper.DexBase64}' | base64 -d > {AppNamesHelper.RemotePath} && chmod 644 {AppNamesHelper.RemotePath}";
+            var uploadResult = await holder.Connection.ExecuteAsync(uploadCommand, cancellationToken);
+            helperAvailable = uploadResult.IsSuccess;
+        }
+
+        if (!helperAvailable)
+            return null;
+
+        var labelsByPackage = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var packageArguments = string.Join(' ', packageNames);
+        var helperCommand = $"app_process -cp {AppNamesHelper.RemotePath} /system/bin uc.adbtv.AppNames {packageArguments}";
+        await foreach (string appLine in holder.Connection.ExecuteLinesAsync(helperCommand, cancellationToken))
+        {
+            var separatorIndex = appLine.IndexOf('\t');
+            if (separatorIndex <= 0)
+                continue;
+
+            var packageName = appLine[..separatorIndex].Trim();
+            var label = appLine[(separatorIndex + 1)..].Trim();
+            if (LooksLikePackageName(packageName))
+                labelsByPackage[packageName] = string.IsNullOrEmpty(label) ? packageName : label;
+        }
+
+        return labelsByPackage;
     }
 
     private void SetAppsCache(string baseEntityId, List<AppReference> appReferences)
@@ -700,6 +776,9 @@ internal sealed partial class AdbWebSocketHandler(
         bool needsApps = subscribedEntities.Any(static e => e.EntityType is EntityType.MediaPlayer or EntityType.Select);
         if (power == PowerState.On && needsApps && await PopulateApps(wsId, baseEntityId, cancellationToken))
         {
+            if (holder is not null)
+                await RefreshAppsIfChangedAsync(holder, baseEntityId, cancellationToken);
+
             var lookup = _entityIdAppsMap.GetAlternateLookup<ReadOnlySpan<char>>();
             if (lookup.TryGetValue(baseEntityId.AsSpan(), out apps)
                 && apps.Count > 0
