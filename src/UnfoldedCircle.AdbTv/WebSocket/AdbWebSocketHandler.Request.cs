@@ -282,6 +282,10 @@ internal sealed partial class AdbWebSocketHandler
                     MediaPlayerEntityFeature.Home,
                     MediaPlayerEntityFeature.Info,
                     MediaPlayerEntityFeature.SelectSource,
+                    MediaPlayerEntityFeature.Seek,
+                    MediaPlayerEntityFeature.MediaDuration,
+                    MediaPlayerEntityFeature.MediaPosition,
+                    MediaPlayerEntityFeature.MediaTitle,
                     MediaPlayerEntityFeature.Settings
                 ],
                 Options = new Dictionary<string, ISet<string>>(StringComparer.OrdinalIgnoreCase)

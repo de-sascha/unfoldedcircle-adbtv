@@ -143,4 +143,10 @@ internal static partial class IntegrationLogger
 
     [LoggerMessage(EventId = 51, Level = LogLevel.Information, Message = "App list of {EntityId} changed: {Before} apps before, {After} now.")]
     public static partial void AppListRefreshed(this ILogger logger, string entityId, int before, int after);
+
+    [LoggerMessage(EventId = 52, Level = LogLevel.Information, Message = "Seeking {EntityId} in {PackageName} to {Position} s.")]
+    public static partial void SeekingMedia(this ILogger logger, string entityId, string packageName, int position);
+
+    [LoggerMessage(EventId = 53, Level = LogLevel.Warning, Message = "Failed to seek {EntityId}.")]
+    public static partial void FailedToSeekMedia(this ILogger logger, Exception exception, string entityId);
 }
