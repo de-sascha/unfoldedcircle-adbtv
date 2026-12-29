@@ -152,12 +152,30 @@ internal sealed partial class AdbWebSocketHandler(
         if (adbTvClientHolder is null)
             return false;
 
-        var result = await adbTvClientHolder.Connection.StartAppAsync(packageName, cancellationToken);
+        var result = await LaunchAppAsync(adbTvClientHolder, packageName, cancellationToken);
         if (result.IsLaunched)
             return true;
 
         _logger.FailedToStartApp(wsId, entityId, packageName);
         return false;
+    }
+
+    /// <summary>Some TV apps only have an entry for the launcher of a TV, so the default one does not find them.</summary>
+    private static async Task<AdbAppLaunchResult> LaunchAppAsync(AdbTvClientHolder holder, string packageName, CancellationToken cancellationToken)
+    {
+        var result = await holder.Connection.StartAppAsync(packageName, cancellationToken);
+        if (result.IsLaunched)
+            return result;
+
+        var raw = await holder.Connection.ExecuteAsync(
+            $"monkey -p '{packageName}' -c android.intent.category.LEANBACK_LAUNCHER 1", cancellationToken);
+        // monkey can report success without having found anything to start.
+        const string nothingFound = "No activities found";
+        return raw.IsSuccess
+            && !raw.Stdout.Contains(nothingFound, StringComparison.Ordinal)
+            && !raw.Stderr.Contains(nothingFound, StringComparison.Ordinal)
+                ? new AdbAppLaunchResult(true, null, raw)
+                : result;
     }
 
     private async ValueTask<AppReference?> ResolveAppIdentifierAsync(
@@ -906,7 +924,7 @@ internal sealed partial class AdbWebSocketHandler(
                 _logger.RawCommandFailed(adbTvClientHolder.ClientKey, command, shellResult.Stderr);
                 return EntityCommandResult.Failure;
             case CommandType.App:
-                var adbAppLaunchResult = await adbTvClientHolder.Connection.StartAppAsync(command, cancellationToken);
+                var adbAppLaunchResult = await LaunchAppAsync(adbTvClientHolder, command, cancellationToken);
                 if (adbAppLaunchResult.IsLaunched)
                     return EntityCommandResult.Other;
 
